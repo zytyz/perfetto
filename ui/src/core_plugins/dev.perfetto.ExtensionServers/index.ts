@@ -18,9 +18,12 @@ import type {AppImpl} from '../../core/app_impl';
 import type {PerfettoPlugin} from '../../public/plugin';
 import type {RouteArgs} from '../../public/route_schema';
 import {
-  initializeServers,
-  initializeServerFromManifest,
+  EMPTY_EXTENSION_CONTENT,
+  type ExtensionContent,
   loadManifest,
+  loadServerFromManifest,
+  loadServers,
+  mergeExtensionContent,
   showErrorsOnCompletion,
 } from './extension_server';
 import {
@@ -73,16 +76,31 @@ export default class ExtensionServersPlugin implements PerfettoPlugin {
       ctx.setIsInternalUser(embedder.manifest.then((r) => r.ok));
     }
 
-    maybeAddExtServerFromUrl(setting, args).then(async () => {
-      const nonEmbedderServers = setting
-        .get()
-        .filter((s) => !embedder || !sameServerLocation(s, embedder.location));
-      const [embedderResults, serverResults] = await Promise.all([
-        maybeAddEmbedderExtServer(ctx, setting, embedder),
-        initializeServers(ctx, nonEmbedderServers),
-      ]);
-      showErrorsOnCompletion([...embedderResults, ...serverResults]);
-    });
+    const content = maybeAddExtServerFromUrl(setting, args)
+      .then(async () => {
+        const nonEmbedderServers = setting
+          .get()
+          .filter(
+            (s) => !embedder || !sameServerLocation(s, embedder.location),
+          );
+        const contents = await Promise.all([
+          maybeAddEmbedderExtServer(setting, embedder),
+          loadServers(nonEmbedderServers),
+        ]);
+        return mergeExtensionContent(contents);
+      })
+      .catch((e) => {
+        console.error('ExtensionServers: failed to load servers', e);
+        return EMPTY_EXTENSION_CONTENT;
+      });
+
+    // Register the content synchronously, so that a trace opened at page
+    // start waits for the extension servers before its trace processor
+    // starts.
+    ctx.addMacros(content.then((c) => c.macros));
+    ctx.addSqlPackages(content.then((c) => c.sqlPackages));
+    ctx.addProtoDescriptors(content.then((c) => c.protoDescriptors));
+    content.then((c) => showErrorsOnCompletion(c.results));
   }
 }
 
@@ -272,23 +290,18 @@ function loadEmbedderExtServer(ctx: AppImpl) {
 // persist it and initialize it. If it is already there, just initialize it.
 // The manifest is pre-loaded so the fetch is shared with internal user detection.
 async function maybeAddEmbedderExtServer(
-  ctx: AppImpl,
   setting: Setting<ExtensionServer[]>,
   embedder?: {location: UserInput; manifest: Promise<Result<Manifest>>},
-): Promise<Result<unknown>[]> {
-  if (!embedder) return [];
+): Promise<ExtensionContent> {
+  if (!embedder) return EMPTY_EXTENSION_CONTENT;
   const {location} = embedder;
   const manifest = await embedder.manifest;
-  if (!manifest.ok) return [];
+  if (!manifest.ok) return EMPTY_EXTENSION_CONTENT;
 
   // If already configured by the user, initialize the existing entry.
   const existing = setting.get().find((s) => sameServerLocation(s, location));
   if (existing) {
-    return initializeServerFromManifest(
-      ctx,
-      existing,
-      Promise.resolve(manifest),
-    );
+    return loadServerFromManifest(existing, Promise.resolve(manifest));
   }
 
   // Otherwise, persist a new server entry and initialize it.
@@ -300,7 +313,7 @@ async function maybeAddEmbedderExtServer(
     origin: 'embedder_managed',
   };
   setting.set([...setting.get(), server]);
-  return initializeServerFromManifest(ctx, server, Promise.resolve(manifest));
+  return loadServerFromManifest(server, Promise.resolve(manifest));
 }
 
 // Handles the "share extension server" flow. When a user clicks a shared URL
